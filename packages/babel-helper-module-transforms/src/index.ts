@@ -21,13 +21,6 @@ import type { NodePath } from "@babel/core";
 
 export { buildDynamicImport } from "./dynamic-import.ts";
 
-if (!process.env.BABEL_8_BREAKING && !USE_ESM && !IS_STANDALONE) {
-  // eslint-disable-next-line no-restricted-globals
-  exports.getDynamicImportSource =
-    // eslint-disable-next-line no-restricted-globals, import/extensions
-    require("./dynamic-import").getDynamicImportSource;
-}
-
 export { default as getModuleName } from "./get-module-name.ts";
 export type { PluginOptions } from "./get-module-name.ts";
 
@@ -35,11 +28,12 @@ export { hasExports, isSideEffectImport, isModule, rewriteThis };
 
 export interface RewriteModuleStatementsAndPrepareHeaderOptions {
   exportName?: string;
-  strict: boolean;
+  strict?: boolean;
   allowTopLevelThis?: boolean;
-  strictMode: boolean;
+  strictMode?: boolean;
   loose?: boolean;
   importInterop?: ImportInterop;
+  /** @deprecated Use the `importInterop` instead. */
   noInterop?: boolean;
   lazy?: Lazy.Lazy;
   getWrapperPayload?: (
@@ -68,9 +62,12 @@ export function rewriteModuleStatementsAndPrepareHeader(
     strict,
     allowTopLevelThis,
     strictMode,
-    noInterop,
-    importInterop = noInterop ? "none" : "babel",
-    // TODO(Babel 8): After that `lazy` implementation is moved to the CJS
+    importInterop = (
+      arguments[1] as RewriteModuleStatementsAndPrepareHeaderOptions
+    ).noInterop
+      ? "none"
+      : "babel",
+    // TODO(Babel 9): After that `lazy` implementation is moved to the CJS
     // transform, remove this parameter.
     lazy,
     getWrapperPayload = Lazy.toGetWrapperPayload(lazy ?? false),
@@ -78,12 +75,8 @@ export function rewriteModuleStatementsAndPrepareHeader(
     esNamespaceOnly,
     filename,
 
-    constantReexports = process.env.BABEL_8_BREAKING
-      ? undefined
-      : arguments[1].loose,
-    enumerableModuleMeta = process.env.BABEL_8_BREAKING
-      ? undefined
-      : arguments[1].loose,
+    constantReexports = undefined,
+    enumerableModuleMeta = undefined,
     noIncompleteNsImportDetection,
   }: RewriteModuleStatementsAndPrepareHeaderOptions,
 ) {
@@ -132,7 +125,6 @@ export function rewriteModuleStatementsAndPrepareHeader(
   // Create all of the statically known named exports.
   headers.push(
     ...buildExportInitializationStatements(
-      path,
       meta,
       wrapReference,
       constantReexports,
@@ -163,7 +155,7 @@ export function wrapInterop(
   programPath: NodePath<t.Program>,
   expr: t.Expression,
   type: InteropType,
-): t.CallExpression {
+): t.CallExpression | null {
   if (type === "none") {
     return null;
   }
@@ -240,7 +232,9 @@ export function buildNamespaceInitStatements(
               }
             });
           `
-        : template.statement`EXPORTS.NAME = NAMESPACE;`)({
+        : metadata.stringSpecifiers.has(exportName)
+          ? template.statement`EXPORTS["NAME"] = NAMESPACE;`
+          : template.statement`EXPORTS.NAME = NAMESPACE;`)({
         EXPORTS: metadata.exportName,
         NAME: exportName,
         NAMESPACE: t.cloneNode(srcNamespace),
@@ -291,7 +285,7 @@ function buildReexportsFromMeta(
   meta: ModuleMetadata,
   metadata: SourceModuleMetadata,
   constantReexports: boolean,
-  wrapReference: (ref: t.Expression, payload: unknown) => t.Expression | null,
+  wrapReference: (ref: t.Identifier, payload: unknown) => t.Expression | null,
 ): t.Statement[] {
   let namespace: t.Expression = t.identifier(metadata.name);
   namespace = wrapReference(namespace, metadata.wrap) ?? namespace;
@@ -319,6 +313,9 @@ function buildReexportsFromMeta(
       namespaceImport,
     };
     if (constantReexports || t.isIdentifier(namespaceImport)) {
+      if (exportName === "__proto__") {
+        return buildInitStatement(meta, [exportName], namespaceImport);
+      }
       if (stringSpecifiers.has(exportName)) {
         return ReexportTemplate.constantComputed(astNodes);
       } else {
@@ -447,13 +444,12 @@ function buildExportNameListDeclaration(
  * export names with their expected values.
  */
 function buildExportInitializationStatements(
-  programPath: NodePath,
   metadata: ModuleMetadata,
   wrapReference: (ref: t.Expression, payload: unknown) => t.Expression | null,
   constantReexports: boolean | void = false,
   noIncompleteNsImportDetection: boolean | void = false,
 ) {
-  const initStatements: Array<[string, t.Statement | null]> = [];
+  const initStatements: [string, t.Statement | null][] = [];
 
   for (const [localName, data] of metadata.local) {
     if (data.kind === "import") {
@@ -465,9 +461,13 @@ function buildExportInitializationStatements(
         data.names[0],
         buildInitStatement(metadata, data.names, t.identifier(localName)),
       ]);
-    } else if (!noIncompleteNsImportDetection) {
+    } else {
       for (const exportName of data.names) {
-        initStatements.push([exportName, null]);
+        // `__proto__` always needs its own property: assigning it would
+        // otherwise call the setter on `Object.prototype`.
+        if (!noIncompleteNsImportDetection || exportName === "__proto__") {
+          initStatements.push([exportName, null]);
+        }
       }
     }
   }
@@ -485,8 +485,8 @@ function buildExportInitializationStatements(
         initStatements.push([reexports[i], reexportsStatements[i]]);
       }
     }
-    if (!noIncompleteNsImportDetection) {
-      for (const exportName of data.reexportNamespace) {
+    for (const exportName of data.reexportNamespace) {
+      if (!noIncompleteNsImportDetection || exportName === "__proto__") {
         initStatements.push([exportName, null]);
       }
     }
@@ -503,8 +503,11 @@ function buildExportInitializationStatements(
 
   const results = [];
   if (noIncompleteNsImportDetection) {
-    for (const [, initStatement] of initStatements) {
-      results.push(initStatement);
+    for (const [exportName, initStatement] of initStatements) {
+      results.push(
+        initStatement ??
+          buildInitStatement(metadata, [exportName], t.buildUndefinedNode()),
+      );
     }
   } else {
     // We generate init statements (`exports.a = exports.b = ... = void 0`)
@@ -520,7 +523,7 @@ function buildExportInitializationStatements(
               buildInitStatement(
                 metadata,
                 uninitializedExportNames,
-                programPath.scope.buildUndefinedNode(),
+                t.buildUndefinedNode(),
               ),
             );
             // reset after uninitializedExportNames has been transformed
@@ -537,7 +540,7 @@ function buildExportInitializationStatements(
           buildInitStatement(
             metadata,
             uninitializedExportNames,
-            programPath.scope.buildUndefinedNode(),
+            t.buildUndefinedNode(),
           ),
         );
       }
@@ -565,6 +568,7 @@ const InitTemplate = {
   define: ({ exports, name, value }: InitParts) =>
     template.expression.ast`
       Object.defineProperty(${exports}, "${name}", {
+        configurable: true,
         enumerable: true,
         value: void 0,
         writable: true

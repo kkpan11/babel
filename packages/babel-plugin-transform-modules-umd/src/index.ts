@@ -45,14 +45,23 @@ export interface Options extends PluginOptions {
   exactGlobals?: boolean;
   globals?: Record<string, string>;
   importInterop?: RewriteModuleStatementsAndPrepareHeaderOptions["importInterop"];
+  /** @deprecated Use the `constantReexports` and `enumerableModuleMeta` assumptions instead. */
   loose?: boolean;
+  /** @deprecated Use the `importInterop` option instead. */
   noInterop?: boolean;
   strict?: boolean;
   strictMode?: boolean;
 }
 
 export default declare((api, options: Options) => {
-  api.assertVersion(REQUIRED_VERSION(7));
+  api.assertVersion(REQUIRED_VERSION("^7.0.0-0 || ^8.0.0"));
+
+  if ("loose" in options) {
+    console.warn(
+      "@babel/plugin-transform-modules-umd: The 'loose' option has been deprecated, " +
+        "use the `constantReexports` and `enumerableModuleMeta` assumptions instead (https://babeljs.io/assumptions).",
+    );
+  }
 
   const {
     globals,
@@ -60,8 +69,7 @@ export default declare((api, options: Options) => {
     allowTopLevelThis,
     strict,
     strictMode,
-    noInterop,
-    importInterop,
+    importInterop = options.noInterop ? "none" : "babel",
   } = options;
 
   const constantReexports =
@@ -69,14 +77,17 @@ export default declare((api, options: Options) => {
   const enumerableModuleMeta =
     api.assumption("enumerableModuleMeta") ?? options.loose;
 
+  const getGlobal = (browserGlobals: Record<string, string>, name: string) =>
+    Object.hasOwn(browserGlobals, name) ? browserGlobals[name] : undefined;
+
   /**
    * Build the assignment statements that initialize the UMD global.
    */
   function buildBrowserInit(
     browserGlobals: Record<string, string>,
-    exactGlobals: boolean,
+    exactGlobals: boolean | undefined,
     filename: string,
-    moduleName: t.StringLiteral | void,
+    moduleName: t.StringLiteral | undefined,
   ) {
     const moduleNameOrBasename = moduleName
       ? moduleName.value
@@ -88,7 +99,7 @@ export default declare((api, options: Options) => {
     let initAssignments = [];
 
     if (exactGlobals) {
-      const globalName = browserGlobals[moduleNameOrBasename];
+      const globalName = getGlobal(browserGlobals, moduleNameOrBasename);
 
       if (globalName) {
         initAssignments = [];
@@ -126,12 +137,12 @@ export default declare((api, options: Options) => {
    */
   function buildBrowserArg(
     browserGlobals: Record<string, string>,
-    exactGlobals: boolean,
+    exactGlobals: boolean | undefined,
     source: string,
   ) {
     let memberExpression: t.MemberExpression;
     if (exactGlobals) {
-      const globalRef = browserGlobals[source];
+      const globalRef = getGlobal(browserGlobals, source);
       if (globalRef) {
         memberExpression = globalRef
           .split(".")
@@ -148,7 +159,7 @@ export default declare((api, options: Options) => {
       }
     } else {
       const requireName = basename(source, extname(source));
-      const globalName = browserGlobals[requireName] || requireName;
+      const globalName = getGlobal(browserGlobals, requireName) || requireName;
       memberExpression = t.memberExpression(
         t.identifier("global"),
         t.identifier(t.toIdentifier(globalName)),
@@ -168,7 +179,7 @@ export default declare((api, options: Options) => {
           const browserGlobals = globals || {};
 
           const moduleName = getModuleName(this.file.opts, options);
-          let moduleNameLiteral: void | t.StringLiteral;
+          let moduleNameLiteral: t.StringLiteral | undefined;
           if (moduleName) moduleNameLiteral = t.stringLiteral(moduleName);
 
           const { meta, headers } = rewriteModuleStatementsAndPrepareHeader(
@@ -179,7 +190,6 @@ export default declare((api, options: Options) => {
               strict,
               strictMode,
               allowTopLevelThis,
-              noInterop,
               importInterop,
               filename: this.file.opts.filename,
             },
@@ -265,7 +275,7 @@ export default declare((api, options: Options) => {
             }) as t.Statement,
           ])[0] as NodePath<t.ExpressionStatement>;
           const umdFactory = (
-            umdWrapper.get("expression.arguments")[1] as NodePath<t.Function>
+            umdWrapper.get("expression.arguments.1") as NodePath<t.Function>
           ).get("body") as NodePath<t.BlockStatement>;
           umdFactory.pushContainer("directives", directives);
           umdFactory.pushContainer("body", body);

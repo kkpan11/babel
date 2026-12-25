@@ -1,31 +1,40 @@
 import _Symbol from "core-js-pure/features/symbol/index.js";
+import _Symbol$iterator from "core-js-pure/features/symbol/iterator.js";
 import _getIteratorMethod from "core-js-pure/features/get-iterator-method.js";
+import _Array$isArray from "core-js-pure/features/array/is-array.js";
+import _valuesInstanceProperty from "core-js-pure/features/instance/values.js";
 import _pushInstanceProperty from "core-js-pure/features/instance/push.js";
-function _iterableToArrayLimit(r, l) {
-  var t = null == r ? null : "undefined" != typeof _Symbol && _getIteratorMethod(r) || r["@@iterator"];
-  if (null != t) {
-    var e,
-      n,
+import _indexOfInstanceProperty from "core-js-pure/features/instance/index-of.js";
+function _iterableToArrayLimit(r, l, e) {
+  if (null != r) {
+    var t,
       i,
-      u,
-      a = [],
-      f = !0,
-      o = !1;
-    try {
-      if (i = (t = t.call(r)).next, 0 === l) {
-        if (Object(t) !== t) return;
-        f = !1;
-      } else for (; !(f = (e = i.call(t)).done) && (_pushInstanceProperty(a).call(a, e.value), a.length !== l); f = !0);
-    } catch (r) {
-      o = !0, n = r;
-    } finally {
+      n,
+      a = "undefined" != typeof _Symbol,
+      f = "@@iterator",
+      u = a && _Symbol$iterator,
+      o = a && _getIteratorMethod(r) || r[f];
+    if (_Array$isArray(r) && (null == o ? !a || Object(u) === u || !""[u] : o === (a && (_valuesInstanceProperty([]) || [][u]) || [][f]))) return r;
+    if (null != o) {
+      var y = [],
+        c = !0,
+        b = !1;
       try {
-        if (!f && null != t["return"] && (u = t["return"](), Object(u) !== u)) return;
+        if (i = (o = o.call(r)).next, 0 === l) {
+          if (Object(o) !== o) return;
+          c = !1;
+        } else for (; !(c = (u = i.call(o)).done) && (_pushInstanceProperty(y).call(y, e && -1 !== _indexOfInstanceProperty(e).call(e, y.length) ? void 0 : u.value), y.length !== l); c = !0);
+      } catch (r) {
+        b = !0, t = r;
       } finally {
-        if (o) throw n;
+        try {
+          if (!c && null != (n = o["return"]) && (n = n.call(o), Object(n) !== n)) return;
+        } finally {
+          if (b) throw t;
+        }
       }
+      return y;
     }
-    return a;
   }
 }
 export { _iterableToArrayLimit as default };

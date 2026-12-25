@@ -1,8 +1,8 @@
 import { parse } from "@babel/parser";
 import * as t from "@babel/types";
+import generate from "@babel/generator";
 
-import _traverse from "../lib/index.js";
-const traverse = _traverse.default || _traverse;
+import traverse from "../lib/index.js";
 
 describe("path/family", function () {
   describe("getBindingIdentifiers", function () {
@@ -78,11 +78,81 @@ describe("path/family", function () {
       expect(lastSibling.getNextSibling().node).toBeFalsy();
     });
 
-    it("should return all preceding and succeeding sibling nodes", function () {
-      expect(sibling.getAllNextSiblings().length).toBeTruthy();
-      expect(lastSibling.getAllPrevSiblings().length).toBeTruthy();
-      expect(sibling.getAllNextSiblings()).toHaveLength(2);
-      expect(lastSibling.getAllPrevSiblings()).toHaveLength(2);
+    describe("getAllPrevSiblings and getAllNextSiblings", function () {
+      it("should return all preceding and succeeding sibling nodes", function () {
+        expect(sibling.getAllNextSiblings().length).toBeTruthy();
+        expect(lastSibling.getAllPrevSiblings().length).toBeTruthy();
+        expect(sibling.getAllNextSiblings()).toHaveLength(2);
+        expect(lastSibling.getAllPrevSiblings()).toHaveLength(2);
+      });
+
+      it("should handle a non-numeric key", function () {
+        const ast = parse("var a = 1");
+        let sibling;
+        traverse(ast, {
+          Identifier(path) {
+            sibling = path;
+          },
+        });
+        expect(sibling).toBeDefined();
+        expect(sibling.key).toBe("id");
+        expect(sibling.getAllPrevSiblings()).toHaveLength(0);
+        expect(sibling.getAllNextSiblings()).toHaveLength(0);
+      });
+
+      it.each([NaN, Infinity, -Infinity, 0.1, -0.1])(
+        "should handle a non-integer numeric key %s due to corrupted AST",
+        function (nonIntegerKey) {
+          const ast = parse("var a = ['prev', 0, 'next']");
+          let sibling;
+          traverse(ast, {
+            NumericLiteral(path) {
+              sibling = path;
+              // Manipulate the key to be non-integer
+              sibling.key = nonIntegerKey;
+            },
+          });
+          expect(sibling).toBeDefined();
+          expect(sibling.key).toBe(nonIntegerKey);
+          expect(sibling.getAllPrevSiblings()).toHaveLength(0);
+          expect(sibling.getAllNextSiblings()).toHaveLength(0);
+        },
+      );
+
+      it("should handle null nodes", function () {
+        const ast = parse(
+          "const InuktitutSeasons = [ukiuq, /* upirngaksaaq */, upirngaaq, /* aujaq */, ukiaqsaaq, /* ukiaq */]",
+        );
+        let sibling;
+        traverse(ast, {
+          Identifier(path) {
+            if (path.node.name === "upirngaaq") {
+              sibling = path;
+            }
+          },
+        });
+        expect(sibling).toBeDefined();
+        expect(sibling.getAllPrevSiblings()).toHaveLength(2); // ukiuq and the null node (upirngaksaaq)
+        expect(sibling.getAllNextSiblings()).toHaveLength(2); // the null node (aujaq) and ukiaqsaaq
+      });
+
+      it("should handle removed nodes", function () {
+        const ast = parse("var arr = [1, 2, 3, 4, 5]");
+        let sibling;
+        traverse(ast, {
+          ArrayExpression(path) {
+            const elementsPaths = path.get("elements");
+            elementsPaths[0].remove();
+            elementsPaths[elementsPaths.length - 1].remove();
+            sibling = path.get("elements")[1];
+          },
+        });
+        expect(sibling).toBeDefined();
+        expect(sibling.node.type).toBe("NumericLiteral");
+        expect(sibling.node.value).toBe(3);
+        expect(sibling.getAllPrevSiblings()).toHaveLength(1);
+        expect(sibling.getAllNextSiblings()).toHaveLength(1);
+      });
     });
 
     it("should initialize path.scope when needed", function () {
@@ -154,6 +224,35 @@ describe("path/family", function () {
       expect(records).toHaveLength(1);
       expect(records[0].node.type).toBe("ExpressionStatement");
       expect(records[0].node.expression.type).toBe("BinaryExpression");
+    });
+
+    it.each([
+      ["switch (x) { case 1: a; break; }", ["a;"], "switch(x){case 1:a;}"],
+      [
+        "switch (x) { case 1: var a; break; }",
+        ["var a;", "void 0;"],
+        "switch(x){case 1:var a;void 0;}",
+      ],
+      [
+        "switch (x) { case 1: break; }",
+        ["void 0;"],
+        "switch(x){case 1:void 0;}",
+      ],
+      [
+        "switch (x) { case 1: var a; { break; } }",
+        ["var a;", "void 0;"],
+        "switch(x){case 1:var a;{void 0;}}",
+      ],
+    ])("should replace the break statements in %s", (code, records, output) => {
+      const ast = parse(code);
+      traverse(ast, {
+        Program(path) {
+          expect(
+            path.getCompletionRecords().map(p => generate(p.node).code),
+          ).toEqual(records);
+        },
+      });
+      expect(generate(ast, { compact: true }).code).toBe(output);
     });
 
     it("should be empty if there are only variable declarations", function () {

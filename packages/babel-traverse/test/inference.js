@@ -1,8 +1,7 @@
 import { parse } from "@babel/parser";
 import * as t from "@babel/types";
 
-import _traverse from "../lib/index.js";
-const traverse = _traverse.default || _traverse;
+import traverse from "../lib/index.js";
 
 function getPath(code, options) {
   const ast = parse(code, options);
@@ -319,6 +318,53 @@ describe("inference with Flow", function () {
       // logic just bails out to "any" to avoid infinite loops.
       expect(path.getTypeAnnotation()).toEqual({ type: "AnyTypeAnnotation" });
     });
+  });
+  describe("isBaseType and couldBeBaseType", () => {
+    const BASE_TYPES = [
+      "string",
+      "number",
+      "boolean",
+      "any",
+      "mixed",
+      "empty",
+      "void",
+    ];
+
+    it.each(BASE_TYPES)("(x: %s)", baseType => {
+      const path = flowGetPath(`(x: ${baseType})`).get("body.0.expression");
+      for (const name of BASE_TYPES) {
+        expect(path.isBaseType(name)).toBe(name === baseType);
+      }
+    });
+
+    it("throws for unknown base types unless soft", () => {
+      const path = flowGetPath("(x: string)").get("body.0.expression");
+      expect(() => path.isBaseType("object")).toThrow(
+        "Unknown base type object",
+      );
+      expect(path.isBaseType("object", true)).toBe(false);
+      expect(path.couldBeBaseType("object")).toBe(false);
+    });
+
+    it.each([
+      ["(x: string)", ["string"]],
+      ["(x: string | number)", ["string", "number"]],
+      ["(x: string | any)", BASE_TYPES],
+      ["(x: any)", BASE_TYPES],
+    ])("%s could be %j", (code, expected) => {
+      const path = flowGetPath(code).get("body.0.expression");
+      for (const name of BASE_TYPES) {
+        expect(path.couldBeBaseType(name)).toBe(expected.includes(name));
+      }
+    });
+  });
+  it.each([
+    ["for (var x in y);", "body.0.left.declarations.0.init", "String"],
+    ["for (var x of y);", "body.0.left.declarations.0.init", "Any"],
+    ["var x;", "body.0.declarations.0.init", "Void"],
+  ])("infers the missing initializer in %s", (code, key, type) => {
+    const path = flowGetPath(code).get(key);
+    expect(path.getTypeAnnotation().type).toBe(`${type}TypeAnnotation`);
   });
   describe(`isGenericType("Array")`, () => {
     it.each([

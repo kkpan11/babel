@@ -1,4 +1,5 @@
 import type { NodePath } from "@babel/traverse";
+import { walkUpTransparentExprWrappers } from "@babel/helper-skip-transparent-expression-wrappers";
 
 /**
  * Test if a NodePath will be cast to boolean when evaluated.
@@ -10,13 +11,12 @@ import type { NodePath } from "@babel/traverse";
  * @example
  * // returns false
  * willPathCastToBoolean(NodePath("a?.#b"))
- * @todo Respect transparent expression wrappers
  * @see {@link packages/babel-plugin-transform-optional-chaining/src/util.js}
  * @param {NodePath} path
  * @returns {boolean}
  */
 export function willPathCastToBoolean(path: NodePath): boolean {
-  const maybeWrapped = path;
+  const maybeWrapped = walkUpTransparentExprWrappers(path);
   const { node, parentPath } = maybeWrapped;
   if (parentPath.isLogicalExpression()) {
     const { operator, right } = parentPath.node;
@@ -42,6 +42,8 @@ export function willPathCastToBoolean(path: NodePath): boolean {
   return (
     parentPath.isConditional({ test: node }) ||
     parentPath.isUnaryExpression({ operator: "!" }) ||
-    parentPath.isLoop({ test: node })
+    // @ts-expect-error FIXME: test should allow t.Node
+    parentPath.isForStatement({ test: node }) ||
+    parentPath.isWhile({ test: node })
   );
 }

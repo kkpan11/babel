@@ -1,7 +1,6 @@
 import { parse } from "@babel/parser";
 
-import _traverse from "../lib/index.js";
-const traverse = _traverse.default || _traverse;
+import traverse from "../lib/index.js";
 
 function getPath(code, options = { sourceType: "script" }) {
   const ast = parse(code, options);
@@ -104,6 +103,19 @@ describe("path/introspection", function () {
   });
 
   describe("referencesImport", function () {
+    it("accepts a string import name", function () {
+      const program = getPath(
+        `import { "dep" as a, "a b" as b, "default" as c } from "source"; a; b; c;`,
+        { sourceType: "module" },
+      );
+      const ref = i => program.get(`body.${i}.expression`);
+      expect(ref(1).referencesImport("source", "dep")).toBe(true);
+      expect(ref(2).referencesImport("source", "a b")).toBe(true);
+      expect(ref(3).referencesImport("source", "default")).toBe(true);
+      expect(ref(1).referencesImport("source", "other")).toBe(false);
+      expect(ref(1).referencesImport("other", "dep")).toBe(false);
+    });
+
     it("accepts a default import", function () {
       const program = getPath(`import dep from "source"; dep;`, {
         sourceType: "module",
@@ -212,6 +224,80 @@ describe("path/introspection", function () {
       const reference = program.get("body.1.expression");
       expect(reference.referencesImport("source", "*")).toBe(false);
     });
+    it("rejects a named import via a type-only namespace import member expression", () => {
+      const program = getPath(
+        `import type * as react from "react"; react.memo;`,
+        { sourceType: "module", plugins: ["typescript"] },
+      );
+      const reference = program.get("body.1.expression");
+      expect(reference.referencesImport("react", "memo")).toBe(false);
+    });
+
+    describe("filtered namespace", function () {
+      const options = {
+        sourceType: "module",
+        plugins: ["namespaceImportFilter"],
+      };
+
+      it("rejects a filtered namespace import as a full namespace", function () {
+        const program = getPath(
+          `import { dep } as ns from "source"; ns;`,
+          options,
+        );
+        const reference = program.get("body.1.expression");
+        expect(reference.referencesImport("source", "*")).toBe(false);
+      });
+      it("accepts a filtered name via a member expression", function () {
+        const program = getPath(
+          `import { dep, "😅" } as ns from "source"; ns.dep; ns["😅"];`,
+          options,
+        );
+        expect(
+          program.get("body.1.expression").referencesImport("source", "dep"),
+        ).toBe(true);
+        expect(
+          program.get("body.2.expression").referencesImport("source", "😅"),
+        ).toBe(true);
+      });
+      it("rejects a name not in the filter via a member expression", function () {
+        const program = getPath(
+          `import { dep } as ns from "source"; ns.other;`,
+          options,
+        );
+        const reference = program.get("body.1.expression");
+        expect(reference.referencesImport("source", "other")).toBe(false);
+      });
+      it("rejects a filtered name from the wrong module", function () {
+        const program = getPath(
+          `import { dep } as ns from "wrong-source"; ns.dep;`,
+          options,
+        );
+        const reference = program.get("body.1.expression");
+        expect(reference.referencesImport("source", "dep")).toBe(false);
+      });
+      it("rejects a filtered name via a type-only import", function () {
+        const program = getPath(
+          `import type { memo } as react from "react"; react; react.memo;`,
+          { ...options, plugins: ["typescript", "namespaceImportFilter"] },
+        );
+        expect(
+          program.get("body.1.expression").referencesImport("react", "memo"),
+        ).toBe(false);
+        expect(
+          program.get("body.2.expression").referencesImport("react", "memo"),
+        ).toBe(false);
+      });
+      it("rejects a filtered namespace import as any of its exports", function () {
+        const program = getPath(
+          `import { memo, default, "*" } as ns from "source"; ns;`,
+          options,
+        );
+        const reference = program.get("body.1.expression");
+        expect(reference.referencesImport("source", "memo")).toBe(false);
+        expect(reference.referencesImport("source", "default")).toBe(false);
+        expect(reference.referencesImport("source", "*")).toBe(false);
+      });
+    });
   });
 
   describe("_guessExecutionStatusRelativeTo", function () {
@@ -227,6 +313,61 @@ describe("path/introspection", function () {
 
       expect(a._guessExecutionStatusRelativeTo(b)).toBe("before");
       expect(c._guessExecutionStatusRelativeTo(b)).toBe("unknown");
+    });
+
+    it.each([
+      ["no option", {}],
+      [
+        "createParenthesizedExpressions",
+        { createParenthesizedExpressions: true },
+      ],
+    ])("works with parenthesized calls of functions (%s)", (_, options) => {
+      const program = getPath(
+        `
+        let x;
+        (f)();
+        function f() { x; }
+      `,
+        options,
+      );
+      const binding = program.scope.getBinding("x");
+      const ref = program.get("body.2.body.body.0.expression");
+
+      expect(binding.path._guessExecutionStatusRelativeTo(ref)).toBe("before");
+    });
+  });
+
+  describe("resolve", function () {
+    it.each([
+      ["const a = 1; a", "1"],
+      ["let a = 1; a = 2; a", "a"],
+      ["import a from 'a'; a", "a"],
+      ["const a = a; a", "a"],
+      ["a", "a"],
+      ["const a = (1: any); a", "1"],
+      ["const o = { foo: 1 }; o.foo", "o.foo"],
+    ])("%s resolves to %s", (code, expected) => {
+      const path = getPath(code, { sourceType: "module", plugins: ["flow"] })
+        .get("body")
+        .at(-1)
+        .get("expression");
+      expect(path.resolve().toString()).toBe(expected);
+    });
+
+    it.each([
+      ["const o = { foo: 1 }; o.foo", "1"],
+      ["const o = { ...p, 'foo': 1 }; o['foo']", "1"],
+      ["const o = { [foo]: 1 }; o.foo", "o.foo"],
+      ["const o = { foo: 1 }; o.bar", "o.bar"],
+      ["const o = { foo: 1 }; o[k]", "o[k]"],
+      ["const a = [1, 2]; a[1]", "2"],
+      ["const o = { 1: 1 }; o[1]", "1"],
+      ["const o = { [`b`]: 1 }; o[`a`]", "o[`a`]"],
+      ["const o = { [null]: 1 }; o[/x/]", "o[/x/]"],
+      ["const a = [1, 2]; a[5]", "a[5]"],
+    ])("%s resolves dangerously to %s", (code, expected) => {
+      const path = getPath(code).get("body.1.expression");
+      expect(path.resolve(true).toString()).toBe(expected);
     });
   });
 });

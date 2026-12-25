@@ -1,7 +1,3 @@
-import {
-  describeBabel7,
-  describeBabel8,
-} from "../../../scripts/repo-utils/index.cjs";
 import * as t from "../lib/index.js";
 import { parse } from "@babel/parser";
 
@@ -237,19 +233,8 @@ describe("retrievers", function () {
       expect(Object.keys(ids)).toEqual(bindingNames);
     });
   });
-  describeBabel7("getOuterBindingIdentifiers - Babel 7", function () {
-    it.each([
-      [
-        "class expressions",
-        getBody("(class C { a(b) { let c } })")[0].expression,
-        ["C"],
-      ],
-    ])("%s", (_, program, bindingNames) => {
-      const ids = t.getOuterBindingIdentifiers(program);
-      expect(Object.keys(ids)).toEqual(bindingNames);
-    });
-  });
-  describeBabel8("getOuterBindingIdentifiers - Babel 8", function () {
+
+  describe("getOuterBindingIdentifiers - Babel 8", function () {
     it.each([
       [
         "class expressions",
@@ -316,6 +301,63 @@ describe("retrievers", function () {
         "supports `__proto__` as an identifier name",
         getBody("__proto__ = {}")[0].expression,
         ["__proto__"],
+      ],
+      [
+        "TypeScript assertions around assignment targets",
+        getBody(
+          "[a!, (b as any) = 1, { c: (d satisfies any) }, ...(<any>e)] = [];",
+          { sourceType: "module", plugins: ["typescript"] },
+        )[0].expression,
+        ["e", "d", "b", "a"],
+      ],
+      [
+        "TypeScript assertion around an assigned identifier",
+        getBody("(x as any) = 1", {
+          sourceType: "module",
+          plugins: ["typescript"],
+        })[0].expression,
+        ["x"],
+      ],
+      [
+        "TypeScript assertion around an updated identifier",
+        getBody("x!++", { sourceType: "module", plugins: ["typescript"] })[0]
+          .expression,
+        ["x"],
+      ],
+      [
+        "TypeScript assertion in a for-of statement",
+        getBody("for ((x as any) of []);", {
+          sourceType: "module",
+          plugins: ["typescript"],
+        })[0],
+        ["x"],
+      ],
+      [
+        "TypeScript assertion around a member expression",
+        getBody("(x.y as any) = 1", {
+          sourceType: "module",
+          plugins: ["typescript"],
+        })[0].expression,
+        [],
+      ],
+      [
+        // Invalid since Flow casts are not assignment targets, but the
+        // recovered AST still wraps the identifier in a TypeCastExpression.
+        "Flow type cast around an updated identifier",
+        getBody("(x: any)++", {
+          sourceType: "module",
+          plugins: ["flow"],
+          errorRecovery: true,
+        })[0].expression,
+        ["x"],
+      ],
+      [
+        "parenthesized assignment targets",
+        getBody("[(a), ((b))] = [];", {
+          sourceType: "module",
+          createParenthesizedExpressions: true,
+        })[0].expression,
+        ["b", "a"],
       ],
     ])("%s", (_, program, bindingNames) => {
       const ids = t.getAssignmentIdentifiers(program);

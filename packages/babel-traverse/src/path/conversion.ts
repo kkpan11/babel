@@ -8,8 +8,8 @@ import {
   callExpression,
   conditionalExpression,
   expressionStatement,
+  functionExpression,
   identifier,
-  isIdentifier,
   jsxIdentifier,
   logicalExpression,
   LOGICAL_OPERATORS,
@@ -37,31 +37,17 @@ import {
   exportNamedDeclaration,
   exportSpecifier,
   inherits,
+  buildUndefinedNode,
 } from "@babel/types";
 import type * as t from "@babel/types";
 import template from "@babel/template";
-import { environmentVisitor } from "../visitors.ts";
+import { environmentVisitor, explode } from "../visitors.ts";
 import type NodePath from "./index.ts";
 import type { Visitor } from "../types.ts";
 import { setup } from "./context.ts";
-
-export function toComputedKey(this: NodePath) {
-  let key;
-  if (this.isMemberExpression()) {
-    key = this.node.property;
-  } else if (this.isProperty() || this.isMethod()) {
-    key = this.node.key;
-  } else {
-    throw new ReferenceError("todo");
-  }
-
-  // @ts-expect-error todo(flow->ts) computed does not exist in ClassPrivateProperty
-  if (!this.node.computed) {
-    if (isIdentifier(key)) key = stringLiteral(key.name);
-  }
-
-  return key;
-}
+import { getOrCreateCachedPaths } from "../cache.ts";
+import type Scope from "../scope/index.ts";
+import { walkUpTransparentExprWrappers } from "./lib/transparent-expr-wrappers.ts";
 
 export function ensureBlock(
   this: NodePath<
@@ -87,38 +73,35 @@ export function ensureBlock(
     return bodyNode;
   }
 
-  const statements: Array<t.Statement> = [];
-
-  let stringPath = "body";
-  let key;
-  let listKey;
+  // The path of the block is created while the block is empty: the body is
+  // then moved into it with its path, and the paths of its descendants, so
+  // that crawling the scope of the block does not register their scope
+  // information again through new paths.
+  const block = blockStatement([]);
+  this.node.body = block;
+  let parentPath = this.get("body") as NodePath;
+  const { scope } = parentPath;
+  let container: t.Node | t.Node[] = block.body;
+  let listKey: string | null = "body";
+  let key: string | number = 0;
   if (body.isStatement()) {
-    listKey = "body";
-    key = 0;
-    statements.push(body.node);
+    block.body.push(body.node);
   } else {
-    stringPath += ".body.0";
-    if (this.isFunction()) {
-      key = "argument";
-      statements.push(returnStatement(body.node as t.Expression));
-    } else {
-      key = "expression";
-      statements.push(expressionStatement(body.node as t.Expression));
-    }
+    const isFunction = this.isFunction();
+    container = isFunction
+      ? returnStatement(body.node)
+      : expressionStatement(body.node);
+    block.body.push(container);
+    parentPath = parentPath.get("body.0") as NodePath;
+    listKey = null;
+    key = isFunction ? "argument" : "expression";
   }
-
-  this.node.body = blockStatement(statements);
-  const parentPath = this.get(stringPath) as NodePath;
-  setup.call(
-    body,
-    parentPath,
-    listKey
-      ? // @ts-expect-error listKey must present in parent path
-        parentPath.node[listKey]
-      : parentPath.node,
-    listKey,
-    key,
-  );
+  getOrCreateCachedPaths(parentPath.node, parentPath).set(bodyNode, body);
+  (body as NodePath).parent = parentPath.node;
+  setup.call(body, parentPath, container, listKey, key);
+  // The block of a function body has no scope of its own: the body keeps the
+  // scope of the function
+  if (scope?.block === block) scope.crawl();
 
   // @ts-expect-error TS throws because ensureBlock returns the body node path
   // however, we don't use the return value and treat it as a transform and
@@ -128,25 +111,17 @@ export function ensureBlock(
   return this.node;
 }
 
-if (!process.env.BABEL_8_BREAKING && !USE_ESM) {
-  /**
-   * Keeping this for backward-compatibility. You should use arrowFunctionToExpression() for >=7.x.
-   */
-  // eslint-disable-next-line no-restricted-globals
-  exports.arrowFunctionToShadowed = function (this: NodePath) {
-    if (!this.isArrowFunctionExpression()) return;
-
-    this.arrowFunctionToExpression();
-  };
-}
-
 /**
  * Given an arbitrary function, process its content as if it were an arrow function, moving references
  * to "this", "arguments", "super", and such into the function's parent scope. This method is useful if
  * you have wrapped some set of items in an IIFE or other function, but want "this", "arguments", and super"
  * to continue behaving as expected.
  */
-export function unwrapFunctionEnvironment(this: NodePath) {
+export function unwrapFunctionEnvironment(
+  this: NodePath<
+    t.ArrayExpression | t.FunctionExpression | t.FunctionDeclaration
+  >,
+) {
   if (
     !this.isArrowFunctionExpression() &&
     !this.isFunctionExpression() &&
@@ -160,10 +135,10 @@ export function unwrapFunctionEnvironment(this: NodePath) {
   hoistFunctionEnvironment(this);
 }
 
-function setType<N extends t.Node, T extends N["type"]>(
-  path: NodePath<N>,
+function setType<P extends NodePath, T extends P["type"]>(
+  path: P,
   type: T,
-): asserts path is NodePath<Extract<N, { type: T }>> {
+): asserts path is Extract<P, { type: T }> {
   path.node.type = type;
 }
 
@@ -175,13 +150,11 @@ export function arrowFunctionToExpression(
   {
     allowInsertArrow = true,
     allowInsertArrowWithRest = allowInsertArrow,
-    noNewArrows = process.env.BABEL_8_BREAKING
-      ? // TODO(Babel 8): Consider defaulting to `false` for spec compliance
-        true
-      : !arguments[0]?.specCompliant,
+    // TODO(Babel 9): Consider defaulting to `false` for spec compliance
+    noNewArrows = true,
   }: {
-    allowInsertArrow?: boolean | void;
-    allowInsertArrowWithRest?: boolean | void;
+    allowInsertArrow?: boolean;
+    allowInsertArrowWithRest?: boolean;
     noNewArrows?: boolean;
   } = {},
 ): NodePath<
@@ -201,7 +174,11 @@ export function arrowFunctionToExpression(
     self = self.ensureFunctionName(false) ?? self;
   }
 
-  const { thisBinding, fnPath: fn } = hoistFunctionEnvironment(
+  const {
+    thisBinding,
+    fnPath: fn,
+    capturedInParams,
+  } = hoistFunctionEnvironment(
     self,
     noNewArrows,
     allowInsertArrow,
@@ -234,13 +211,17 @@ export function arrowFunctionToExpression(
       ),
     );
 
-    fn.replaceWith(
-      callExpression(memberExpression(fn.node, identifier("bind")), [
-        checkBinding ? identifier(checkBinding.name) : thisExpression(),
-      ]),
-    );
-
-    return fn.get("callee.object");
+    return fn
+      .replaceWith(
+        callExpression(memberExpression(fn.node, identifier("bind")), [
+          checkBinding
+            ? identifier(checkBinding.name)
+            : capturedInParams
+              ? identifier(thisBinding)
+              : thisExpression(),
+        ]),
+      )[0]
+      .get("callee.object") as NodePath<t.FunctionExpression>;
   }
 
   return fn;
@@ -255,6 +236,24 @@ const getSuperCallsVisitor = environmentVisitor<{
   },
 });
 
+function isClassFieldPath(
+  path: NodePath,
+): path is NodePath<
+  t.ClassProperty | t.ClassPrivateProperty | t.ClassAccessorProperty
+> {
+  return (
+    path.isClassProperty() ||
+    path.isClassPrivateProperty() ||
+    path.isClassAccessorProperty()
+  );
+}
+
+const paramCaptureWrappers = new WeakSet<t.Node>();
+
+function isInParamsOf(path: NodePath, fn: NodePath) {
+  return path.find(p => p.parent === fn.node)?.listKey === "params";
+}
+
 /**
  * Given a function, traverse its contents, and if there are references to "this", "arguments", "super",
  * or "new.target", ensure that these references reference the parent environment around this function.
@@ -265,13 +264,20 @@ const getSuperCallsVisitor = environmentVisitor<{
  */
 function hoistFunctionEnvironment(
   fnPath: NodePath<t.Function>,
-  // TODO(Babel 8): Consider defaulting to `false` for spec compliance
-  noNewArrows: boolean | void = true,
-  allowInsertArrow: boolean | void = true,
-  allowInsertArrowWithRest: boolean | void = true,
-): { thisBinding: string; fnPath: NodePath<t.Function> } {
+  // TODO(Babel 9): Consider defaulting to `false` for spec compliance
+  noNewArrows: boolean = true,
+  allowInsertArrow: boolean = true,
+  allowInsertArrowWithRest: boolean = true,
+): {
+  thisBinding: string;
+  fnPath: NodePath<t.Function>;
+  capturedInParams: boolean;
+} {
   let arrowParent;
+  let child: NodePath = fnPath;
   let thisEnvFn: NodePath<t.Function> = fnPath.findParent(p => {
+    const fromValue = child.key === "value";
+    child = p;
     if (p.isArrowFunctionExpression()) {
       arrowParent ??= p;
       return false;
@@ -279,13 +285,13 @@ function hoistFunctionEnvironment(
     return (
       p.isFunction() ||
       p.isProgram() ||
-      p.isClassProperty({ static: false }) ||
-      p.isClassPrivateProperty({ static: false })
+      (isClassFieldPath(p) && fromValue) ||
+      p.isStaticBlock()
     );
   }) as NodePath<t.Function>;
   const inConstructor = thisEnvFn.isClassMethod({ kind: "constructor" });
 
-  if (thisEnvFn.isClassProperty() || thisEnvFn.isClassPrivateProperty()) {
+  if (isClassFieldPath(thisEnvFn)) {
     if (arrowParent) {
       thisEnvFn = arrowParent;
     } else if (allowInsertArrow) {
@@ -293,23 +299,72 @@ function hoistFunctionEnvironment(
       // top level because the 'this' binding is constant in class
       // properties (since 'super()' has already been called), so we don't
       // need to capture/reassign it at the top level.
-      fnPath.replaceWith(
-        callExpression(
-          arrowFunctionExpression([], toExpression(fnPath.node)),
-          [],
-        ),
-      );
-      thisEnvFn = fnPath.get("callee") as NodePath<t.ArrowFunctionExpression>;
+      thisEnvFn = fnPath
+        .replaceWith(
+          callExpression(
+            arrowFunctionExpression([], toExpression(fnPath.node)),
+            [],
+          ),
+        )[0]
+        .get("callee") as NodePath<t.ArrowFunctionExpression>;
       fnPath = thisEnvFn.get("body") as NodePath<t.FunctionExpression>;
-    } else {
+    } else if (
+      !noNewArrows ||
+      Object.values(getScopeInformation(fnPath)).some(paths => paths.length)
+    ) {
       throw fnPath.buildCodeFrameError(
         "Unable to transform arrow inside class property",
       );
     }
   }
 
+  let scopeInfo = getScopeInformation(fnPath);
+  let capturedInParams = false;
+  const inDerivedConstructor = inConstructor && hasSuperClass(thisEnvFn);
+
+  if (
+    (scopeInfo.thisPaths.length > 0 ||
+      (!noNewArrows && !inDerivedConstructor) ||
+      scopeInfo.argumentsPaths.length > 0 ||
+      scopeInfo.newTargetPaths.length > 0 ||
+      scopeInfo.superProps.length > 0 ||
+      (inConstructor && scopeInfo.superCalls.length > 0)) &&
+    isInParamsOf(fnPath, thisEnvFn)
+  ) {
+    if (
+      inDerivedConstructor &&
+      (scopeInfo.thisPaths.length > 0 ||
+        scopeInfo.superProps.length > 0 ||
+        scopeInfo.superCalls.length > 0)
+    ) {
+      throw fnPath.buildCodeFrameError(
+        "When using '@babel/plugin-transform-arrow-functions', " +
+          "it's not possible to compile `this` or `super` in an arrow function in the parameters of a derived class constructor without compiling parameters.\n" +
+          "Please add '@babel/plugin-transform-parameters' to your Babel configuration.",
+      );
+    }
+
+    const wrapper = fnPath
+      .replaceWith(
+        callExpression(
+          functionExpression(
+            null,
+            [],
+            blockStatement([returnStatement(fnPath.node as t.Expression)]),
+          ),
+          [],
+        ),
+      )[0]
+      .get("callee") as NodePath<t.FunctionExpression>;
+    paramCaptureWrappers.add(wrapper.node);
+    thisEnvFn = wrapper;
+    fnPath = wrapper.get("body.body.0.argument") as NodePath<t.Function>;
+    scopeInfo = getScopeInformation(fnPath);
+    capturedInParams = true;
+  }
+
   const { thisPaths, argumentsPaths, newTargetPaths, superProps, superCalls } =
-    getScopeInformation(fnPath);
+    scopeInfo;
 
   // Convert all super() calls in the constructor, if super is used in an arrow.
   if (inConstructor && superCalls.length > 0) {
@@ -350,7 +405,7 @@ function hoistFunctionEnvironment(
             unaryExpression("typeof", args()),
             stringLiteral("undefined"),
           ),
-          thisEnvFn.scope.buildUndefinedNode(),
+          buildUndefinedNode(),
           args(),
         );
       } else {
@@ -390,9 +445,9 @@ function hoistFunctionEnvironment(
       );
     }
 
-    const flatSuperProps: NodePath<t.MemberExpression>[] = superProps.reduce(
+    const flatSuperProps = superProps.reduce(
       (acc, superProp) => acc.concat(standardizeSuperProperty(superProp)),
-      [],
+      [] as NodePath<t.MemberExpression>[],
     );
 
     flatSuperProps.forEach(superProp => {
@@ -401,16 +456,17 @@ function hoistFunctionEnvironment(
         : // @ts-expect-error super property must not contain private name
           superProp.get("property").node.name;
 
-      const superParentPath = superProp.parentPath;
+      const { node: outerNode, parentPath: superParentPath } =
+        walkUpTransparentExprWrappers(superProp);
 
       const isAssignment = superParentPath.isAssignmentExpression({
-        left: superProp.node,
+        left: outerNode,
       });
       const isCall = superParentPath.isCallExpression({
-        callee: superProp.node,
+        callee: outerNode,
       });
       const isTaggedTemplate = superParentPath.isTaggedTemplateExpression({
-        tag: superProp.node,
+        tag: outerNode,
       });
       const superBinding = getSuperPropBinding(thisEnvFn, isAssignment, key);
 
@@ -438,14 +494,15 @@ function hoistFunctionEnvironment(
         // Replace not only the super.prop, but the whole assignment
         superParentPath.replaceWith(call);
       } else if (isTaggedTemplate) {
-        superProp.replaceWith(
-          callExpression(memberExpression(call, identifier("bind"), false), [
-            thisExpression(),
-          ]),
-        );
-
         thisPaths.push(
-          superProp.get("arguments.0") as NodePath<t.ThisExpression>,
+          superProp
+            .replaceWith(
+              callExpression(
+                memberExpression(call, identifier("bind"), false),
+                [thisExpression()],
+              ),
+            )[0]
+            .get("arguments.0") as NodePath<t.ThisExpression>,
         );
       } else {
         superProp.replaceWith(call);
@@ -455,7 +512,10 @@ function hoistFunctionEnvironment(
 
   // Convert all "this" references in the arrow to point at the alias.
   let thisBinding: string | null;
-  if (thisPaths.length > 0 || !noNewArrows) {
+  if (
+    thisPaths.length > 0 ||
+    (!noNewArrows && !(capturedInParams && inDerivedConstructor))
+  ) {
     thisBinding = getThisBinding(thisEnvFn, inConstructor);
 
     if (
@@ -466,8 +526,8 @@ function hoistFunctionEnvironment(
     ) {
       thisPaths.forEach(thisChild => {
         const thisRef = thisChild.isJSX()
-          ? jsxIdentifier(thisBinding)
-          : identifier(thisBinding);
+          ? jsxIdentifier(thisBinding!)
+          : identifier(thisBinding!);
 
         thisRef.loc = thisChild.node.loc;
         thisChild.replaceWith(thisRef);
@@ -477,7 +537,7 @@ function hoistFunctionEnvironment(
     }
   }
 
-  return { thisBinding, fnPath };
+  return { thisBinding: thisBinding!, fnPath, capturedInParams };
 }
 
 type LogicalOp = Parameters<typeof logicalExpression>[0];
@@ -492,15 +552,16 @@ function standardizeSuperProperty(
 ):
   | [NodePath<t.MemberExpression>]
   | [NodePath<t.MemberExpression>, NodePath<t.MemberExpression>] {
+  const { node: outerNode, parentPath: outerParentPath } =
+    walkUpTransparentExprWrappers(superProp);
   if (
-    superProp.parentPath.isAssignmentExpression() &&
-    superProp.parentPath.node.operator !== "="
+    outerParentPath.isAssignmentExpression({ left: outerNode }) &&
+    outerParentPath.node.operator !== "="
   ) {
-    const assignmentPath = superProp.parentPath;
+    const assignmentPath = outerParentPath;
 
     const op = assignmentPath.node.operator.slice(0, -1) as
-      | LogicalOp
-      | BinaryOp;
+      LogicalOp | BinaryOp;
 
     const value = assignmentPath.node.right;
 
@@ -515,18 +576,16 @@ function standardizeSuperProperty(
 
       const tmp = superProp.scope.generateDeclaredUidIdentifier("tmp");
 
-      const object = superProp.node.object;
-      const property = superProp.node.property as t.Expression;
+      const { object, property } = superProp.node;
 
-      assignmentPath
-        .get("left")
-        .replaceWith(
-          memberExpression(
-            object,
-            assignmentExpression("=", tmp, property),
-            true /* computed */,
-          ),
-        );
+      assignmentPath.get("left").replaceWith(
+        memberExpression(
+          object,
+
+          assignmentExpression("=", tmp, property),
+          true /* computed */,
+        ),
+      );
 
       assignmentPath
         .get("right")
@@ -578,8 +637,8 @@ function standardizeSuperProperty(
       assignmentPath.get("left") as NodePath<t.MemberExpression>,
       assignmentPath.get("right").get("left") as NodePath<t.MemberExpression>,
     ];
-  } else if (superProp.parentPath.isUpdateExpression()) {
-    const updateExpr = superProp.parentPath;
+  } else if (outerParentPath.isUpdateExpression()) {
+    const updateExpr = outerParentPath;
 
     const tmp = superProp.scope.generateDeclaredUidIdentifier("tmp");
     const computedKey = superProp.node.computed
@@ -611,23 +670,23 @@ function standardizeSuperProperty(
         ),
         binaryExpression(
           // map `++` to `+`, and `--` to `-`
-          superProp.parentPath.node.operator[0] as "+" | "-",
+          updateExpr.node.operator[0] as "+" | "-",
           identifier(tmp.name),
           numericLiteral(1),
         ),
       ),
     ];
 
-    if (!superProp.parentPath.node.prefix) {
+    if (!updateExpr.node.prefix) {
       parts.push(identifier(tmp.name));
     }
 
-    updateExpr.replaceWith(sequenceExpression(parts));
+    const sequenceExpr = updateExpr.replaceWith(sequenceExpression(parts))[0];
 
-    const left = updateExpr.get(
+    const left = sequenceExpr.get(
       "expressions.0.right",
     ) as NodePath<t.MemberExpression>;
-    const right = updateExpr.get(
+    const right = sequenceExpr.get(
       "expressions.1.left",
     ) as NodePath<t.MemberExpression>;
     return [left, right];
@@ -651,7 +710,7 @@ function standardizeSuperProperty(
 function hasSuperClass(thisEnvFn: NodePath<t.Function>) {
   return (
     thisEnvFn.isClassMethod() &&
-    !!(thisEnvFn.parentPath.parentPath.node as t.Class).superClass
+    !!thisEnvFn.parentPath.parentPath.node.superClass
   );
 }
 
@@ -737,7 +796,7 @@ function getSuperPropBinding(
 function getBinding(
   thisEnvFn: NodePath,
   key: string,
-  init: (name: string) => t.Expression,
+  init: (name: string) => t.Expression | undefined,
 ) {
   const cacheKey = "binding:" + key;
   let data: string | undefined = thisEnvFn.getData(cacheKey);
@@ -746,10 +805,20 @@ function getBinding(
     data = id.name;
     thisEnvFn.setData(cacheKey, data);
 
-    thisEnvFn.scope.push({
-      id: id,
-      init: init(data),
-    });
+    if (paramCaptureWrappers.has(thisEnvFn.node)) {
+      const wrapper = thisEnvFn as NodePath<t.FunctionExpression>;
+      const [paramPath] = wrapper.pushContainer("params", id);
+      wrapper.scope.registerBinding("param", paramPath);
+      (
+        walkUpTransparentExprWrappers(wrapper)
+          .parentPath as NodePath<t.CallExpression>
+      ).pushContainer("arguments", init(data)!);
+    } else {
+      thisEnvFn.scope.push({
+        id: id,
+        init: init(data),
+      });
+    }
   }
 
   return data;
@@ -787,7 +856,7 @@ const getScopeInformationVisitor = environmentVisitor<ScopeInfo>({
   Identifier(child, { argumentsPaths }) {
     if (!child.isReferencedIdentifier({ name: "arguments" })) return;
 
-    let curr = child.scope;
+    let curr: Scope | undefined = child.scope;
     do {
       if (curr.hasOwnBinding("arguments")) {
         curr.rename("arguments");
@@ -851,24 +920,18 @@ export function splitExportDeclaration(
       declaration.isFunctionExpression() || declaration.isClassExpression();
 
     const scope = declaration.isScope()
-      ? declaration.scope.parent
+      ? declaration.scope.parent!
       : declaration.scope;
 
     // @ts-expect-error id is not defined in expressions other than function/class
     let id = declaration.node.id;
-    let needBindingRegistration = false;
-
     if (!id) {
-      needBindingRegistration = true;
-
       id = scope.generateUidIdentifier("default");
 
       if (standaloneDeclaration || exportExpr) {
         declaration.node.id = cloneNode(id);
       }
     } else if (exportExpr && scope.hasBinding(id.name)) {
-      needBindingRegistration = true;
-
       id = scope.generateUidIdentifier(id.name);
     }
 
@@ -889,9 +952,7 @@ export function splitExportDeclaration(
     this.insertAfter(updatedExportDeclaration);
     this.replaceWith(updatedDeclaration);
 
-    if (needBindingRegistration) {
-      scope.registerDeclaration(this);
-    }
+    scope.registerDeclaration(this);
 
     return this;
   } else if (this.get("specifiers").length > 0) {
@@ -907,36 +968,46 @@ export function splitExportDeclaration(
   const aliasDeclar = exportNamedDeclaration(null, specifiers);
 
   this.insertAfter(aliasDeclar);
-  this.replaceWith(declaration.node);
+  this.replaceWith(declaration.node!);
   return this;
 }
 
-const refersOuterBindingVisitor: Visitor<{
+const getRefersOuterBindingVisitor = (): Visitor<{
   needsRename: boolean;
   name: string;
-}> = {
-  "ReferencedIdentifier|BindingIdentifier"(
-    path: NodePath<t.Identifier>,
-    state,
-  ) {
-    // check if this node matches our function id
-    if (path.node.name !== state.name) return;
-    state.needsRename = true;
-    path.stop();
-  },
-  Scope(path, state) {
-    if (path.scope.hasOwnBinding(state.name)) {
-      path.skip();
-    }
-  },
-};
+}> =>
+  explode({
+    "ReferencedIdentifier|BindingIdentifier"(path, state) {
+      // check if this node matches our function id
+      if (path.node.name !== state.name) return;
+      state.needsRename = true;
+      path.stop();
+    },
+    Scope(path, state) {
+      if (path.scope.hasOwnBinding(state.name)) {
+        path.skip();
+      }
+    },
+  });
+
+function registerLocalName(
+  path: NodePath<t.FunctionExpression | t.ClassExpression>,
+) {
+  path.scope.registerBinding(
+    "local",
+    path.get("id") as NodePath<t.Identifier>,
+    path,
+  );
+}
 
 export function ensureFunctionName<
   N extends t.FunctionExpression | t.ClassExpression,
 >(this: NodePath<N>, supportUnicodeId: boolean): null | NodePath<N> {
   if (this.node.id) return this;
 
-  const res = getFunctionName(this.node, this.parent);
+  // `var f = (function () {})` names the function `f` too.
+  const outer = walkUpTransparentExprWrappers(this);
+  const res = getFunctionName(outer.node as N, outer.parent);
   if (res == null) return this;
   let { name } = res;
 
@@ -985,18 +1056,17 @@ export function ensureFunctionName<
       // so we can safely just set the id and move along as it shadows the
       // bound function id
     }
-  } else if (scope.parent.hasBinding(name) || scope.hasGlobal(name)) {
-    this.traverse(refersOuterBindingVisitor, state);
+  } else if (scope.parent!.hasBinding(name) || scope.hasGlobal(name)) {
+    this.traverse(getRefersOuterBindingVisitor(), state);
   }
 
   if (!state.needsRename) {
     this.node.id = id;
-    if (process.env.BABEL_8_BREAKING) {
-      scope.getProgramParent().referencesSet.add(id.name);
-    } else {
-      // @ts-expect-error Babel 7
-      scope.getProgramParent().references[id.name] = true;
-    }
+    // An own binding of the same name shadows the function name
+    if (!binding) registerLocalName(this);
+
+    scope.getProgramParent().referencesSet.add(id.name);
+
     return this;
   }
 
@@ -1004,12 +1074,10 @@ export function ensureFunctionName<
     // we can just munge the local binding
     scope.rename(id.name);
     this.node.id = id;
-    if (process.env.BABEL_8_BREAKING) {
-      scope.getProgramParent().referencesSet.add(id.name);
-    } else {
-      // @ts-expect-error Babel 7
-      scope.getProgramParent().references[id.name] = true;
-    }
+    registerLocalName(this);
+
+    scope.getProgramParent().referencesSet.add(id.name);
+
     return this;
   }
 

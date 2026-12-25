@@ -1,2 +1,3 @@
 @cd /d "%~dp0"
-@yarn node ./Makefile.mjs %*
+@chcp 65001 >nul
+@node ./Makefile.ts %*

@@ -1,6 +1,7 @@
 import { template, types as t } from "@babel/core";
 import type { File, NodePath, Scope, Visitor } from "@babel/core";
 import { visitors } from "@babel/traverse";
+import { walkUpTransparentExprWrappers } from "@babel/helper-skip-transparent-expression-wrappers";
 
 const findBareSupers = visitors.environmentVisitor<
   NodePath<t.CallExpression>[]
@@ -14,13 +15,11 @@ const findBareSupers = visitors.environmentVisitor<
 });
 
 const referenceVisitor: Visitor<{ scope: Scope }> = {
-  "TSTypeAnnotation|TypeAnnotation"(
-    path: NodePath<t.TSTypeAnnotation | t.TypeAnnotation>,
-  ) {
+  "TSTypeAnnotation|TypeAnnotation"(path) {
     path.skip();
   },
 
-  ReferencedIdentifier(path: NodePath<t.Identifier>, { scope }) {
+  ReferencedIdentifier(path, { scope }) {
     if (scope.hasOwnBinding(path.node.name)) {
       scope.rename(path.node.name);
       path.skip();
@@ -29,7 +28,7 @@ const referenceVisitor: Visitor<{ scope: Scope }> = {
 };
 
 type HandleClassTDZState = {
-  classBinding: Scope.Binding;
+  classBinding: Scope.Binding | null | undefined;
   file: File;
 };
 
@@ -52,7 +51,9 @@ function handleClassTDZ(
 }
 
 const classFieldDefinitionEvaluationTDZVisitor: Visitor<HandleClassTDZState> = {
-  ReferencedIdentifier: handleClassTDZ,
+  ReferencedIdentifier: handleClassTDZ as (
+    path: NodePath<t.Identifier | t.JSXIdentifier>,
+  ) => void,
   "TSTypeAnnotation|TypeAnnotation"(path) {
     path.skip();
   },
@@ -60,6 +61,54 @@ const classFieldDefinitionEvaluationTDZVisitor: Visitor<HandleClassTDZState> = {
 
 interface RenamerState {
   scope: Scope;
+}
+
+// A class in a loop body declares its private names and class references with
+// `let` in the returned scope, so that each iteration gets its own, like the
+// class itself. It is the scope of the closest block around the class in the
+// loop body (switch cases, catch parameters and nested loop heads are not
+// blocks). Returns undefined outside of loop bodies, where `var` is used.
+// `reevaluated` is true in the parts of nested loop heads evaluated on each of
+// their iterations: the variables are assigned each time, but shared by those
+// iterations.
+export function getLoopBodyScope(
+  path: NodePath<t.Class>,
+): { scope: Scope; reevaluated: boolean } | undefined {
+  let block: NodePath | undefined;
+  let reevaluated = false;
+  // Whether the class is in the key of `child`
+  let inMemberKey = false;
+  for (
+    let child: NodePath = path, parent: NodePath | null = path.parentPath;
+    parent;
+    child = parent, parent = parent.parentPath
+  ) {
+    if (parent.isLoop()) {
+      if (child.key === "body") {
+        // Without a block body, Scope#push adds one to the loop
+        return { scope: (block ?? parent).scope, reevaluated };
+      }
+      if (
+        !(parent.isForStatement() && child.key === "init") &&
+        !(parent.isForXStatement() && child.key === "right")
+      ) {
+        reevaluated = true;
+      }
+    }
+    if (
+      // The computed keys of methods and class members are evaluated in the
+      // enclosing scope
+      (parent.isFunction() && child.key !== "key") ||
+      parent.isProgram() ||
+      parent.isStaticBlock() ||
+      (parent.isClassBody() && !inMemberKey)
+    ) {
+      return undefined;
+    }
+    inMemberKey = child.key === "key";
+    if (!block && parent.isBlockStatement()) block = parent;
+  }
+  return undefined;
 }
 
 export function injectInitialization(
@@ -86,9 +135,7 @@ export function injectInitialization(
       newConstructor.body.body.push(template.statement.ast`super(...args)`);
     }
 
-    [constructor] = path
-      .get("body")
-      .unshiftContainer("body", newConstructor) as NodePath<t.ClassMethod>[];
+    [constructor] = path.get("body").unshiftContainer("body", newConstructor);
   }
 
   if (renamer) {
@@ -105,7 +152,8 @@ export function injectInitialization(
       } else {
         nodes = nodes.map(n => t.cloneNode(n));
       }
-      if (!bareSuper.parentPath.isExpressionStatement()) {
+      const outerPath = walkUpTransparentExprWrappers(bareSuper);
+      if (!outerPath.parentPath.isExpressionStatement()) {
         const allNodes: t.Expression[] = [
           bareSuper.node,
           ...nodes.map(n => t.toExpression(n)),
@@ -113,7 +161,7 @@ export function injectInitialization(
         if (!lastReturnsThis) allNodes.push(t.thisExpression());
         bareSuper.replaceWith(t.sequenceExpression(allNodes));
       } else {
-        bareSuper.insertAfter(nodes);
+        outerPath.insertAfter(nodes);
       }
     }
   } else {
@@ -202,4 +250,49 @@ export function extractComputedKeys(
   }
 
   return declarations;
+}
+
+function registerAssignment(path: NodePath<t.AssignmentExpression>) {
+  for (const name of Object.keys(t.getAssignmentIdentifiers(path.node))) {
+    const binding = path.scope.getBinding(name);
+    if (
+      binding &&
+      !binding.constantViolations.some(v => v.node === path.node)
+    ) {
+      binding.reassign(path);
+    }
+  }
+}
+
+const registerAssignmentsVisitor: Visitor = {
+  // Nested scopes are crawled when they are first visited
+  Scope(path) {
+    path.skip();
+  },
+  AssignmentExpression(path) {
+    registerAssignment(path);
+  },
+};
+
+/**
+ * Register the declarations and the assignments of nodes inserted in a scope
+ * that has already been crawled.
+ */
+export function registerInsertedNodes(paths: NodePath[]) {
+  for (const path of paths) {
+    if (
+      path.isVariableDeclaration() ||
+      path.isFunctionDeclaration() ||
+      path.isClassDeclaration()
+    ) {
+      const scope = path.parentPath.scope;
+      (path.isVariableDeclaration({ kind: "var" })
+        ? (scope.getFunctionParent() ?? scope.getProgramParent())
+        : scope.getBlockParent()
+      ).registerDeclaration(path);
+    } else if (path.isAssignmentExpression()) {
+      registerAssignment(path);
+    }
+    if (!path.isScope()) path.traverse(registerAssignmentsVisitor);
+  }
 }

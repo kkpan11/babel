@@ -1,4 +1,3 @@
-import type { Position } from "../../util/location.ts";
 import ScopeHandler, { NameType, Scope } from "../../util/scope.ts";
 import { BindingFlag, ScopeFlag } from "../../util/scopeflags.ts";
 import type * as N from "../../types.ts";
@@ -17,63 +16,56 @@ const enum TsNameType {
   // We need to track them anyway, to avoid "X is not defined" errors
   // when exporting them.
   ExportOnlyBindings = 1 << 4,
+  Imports = 1 << 5,
+  // Global augmentations in a file share their exported import aliases.
+  // A module-level import may have the same name.
+  ExportedGlobalImports = 1 << 6,
 }
 
 class TypeScriptScope extends Scope {
-  tsNames: Map<string, TsNameType> = new Map();
+  tsNames = new Map<string, TsNameType>();
+  declare deferredExports?: N.Identifier[];
 }
 
 // See https://github.com/babel/babel/pull/9766#discussion_r268920730 for an
 // explanation of how typescript handles scope.
 
 export default class TypeScriptScopeHandler extends ScopeHandler<TypeScriptScope> {
-  importsStack: Set<string>[] = [];
+  get inTSNamespace() {
+    return (this.currentScope().flags & ScopeFlag.TS_NAMESPACE) > 0;
+  }
+
+  currentScope(): TypeScriptScope {
+    const scope = super.currentScope();
+    // Non-import declarations in a global augmentation use its parent scope.
+    return scope.flags & ScopeFlag.TS_GLOBAL
+      ? this.scopeStack[this.scopeStack.length - 2]
+      : scope;
+  }
 
   createScope(flags: ScopeFlag): TypeScriptScope {
-    this.importsStack.push(new Set()); // Always keep the top-level scope for export checks.
-
     return new TypeScriptScope(flags);
   }
 
-  enter(flags: ScopeFlag): void {
-    if (flags === ScopeFlag.TS_MODULE) {
-      this.importsStack.push(new Set());
-    }
-
-    super.enter(flags);
-  }
-
-  exit() {
-    const flags = super.exit();
-
-    if (flags === ScopeFlag.TS_MODULE) {
-      this.importsStack.pop();
-    }
-
-    return flags;
-  }
-
-  hasImport(name: string, allowShadow?: boolean) {
-    const len = this.importsStack.length;
-    if (this.importsStack[len - 1].has(name)) {
-      return true;
-    }
-    if (!allowShadow && len > 1) {
-      for (let i = 0; i < len - 1; i++) {
-        if (this.importsStack[i].has(name)) return true;
-      }
-    }
-    return false;
-  }
-
-  declareName(name: string, bindingType: BindingFlag, loc: Position) {
+  declareName(name: string, bindingType: BindingFlag, loc: number) {
     if (bindingType & BindingFlag.FLAG_TS_IMPORT) {
-      if (this.hasImport(name, true)) {
+      let targetScope = super.currentScope();
+      let importFlag = TsNameType.Imports;
+      if (
+        targetScope.flags & ScopeFlag.TS_GLOBAL &&
+        bindingType & BindingFlag.FLAG_TS_EXPORT_ONLY
+      ) {
+        targetScope = this.scopeStack[0];
+        importFlag = TsNameType.ExportedGlobalImports;
+      }
+      const type = targetScope.tsNames.get(name) || 0;
+      if (type & importFlag) {
         this.parser.raise(Errors.VarRedeclaration, loc, {
           identifierName: name,
         });
       }
-      this.importsStack[this.importsStack.length - 1].add(name);
+      targetScope.tsNames.set(name, type | importFlag);
+      this.maybeExportDefined(targetScope, name);
       return;
     }
 
@@ -113,12 +105,12 @@ export default class TypeScriptScopeHandler extends ScopeHandler<TypeScriptScope
     name: string,
     bindingType: BindingFlag,
   ): boolean {
-    const type = scope.tsNames.get(name);
+    const type = scope.tsNames.get(name)!;
     if ((type & TsNameType.Enums) > 0) {
       if (bindingType & BindingFlag.FLAG_TS_ENUM) {
         // Enums can be merged with other enums if they are both
         //  const or both non-const.
-        const isConst = !!(bindingType & BindingFlag.FLAG_TS_CONST_ENUM);
+        const isConst = (bindingType & BindingFlag.FLAG_TS_CONST_ENUM) > 0;
         const wasConst = (type & TsNameType.ConstEnums) > 0;
         return isConst !== wasConst;
       }
@@ -128,7 +120,7 @@ export default class TypeScriptScopeHandler extends ScopeHandler<TypeScriptScope
       bindingType & BindingFlag.FLAG_CLASS &&
       (type & TsNameType.Classes) > 0
     ) {
-      if (scope.names.get(name) & NameType.Lexical) {
+      if (scope.names.get(name)! & NameType.Lexical) {
         // Classes can be merged with interfaces
         return !!(bindingType & BindingFlag.KIND_VALUE);
       } else {
@@ -146,16 +138,15 @@ export default class TypeScriptScopeHandler extends ScopeHandler<TypeScriptScope
   checkLocalExport(id: N.Identifier) {
     const { name } = id;
 
-    if (this.hasImport(name)) return;
-
     const len = this.scopeStack.length;
     for (let i = len - 1; i >= 0; i--) {
       const scope = this.scopeStack[i];
-      const type = scope.tsNames.get(name);
+      if (scope.tsNames.has(name)) return;
       if (
-        (type & TsNameType.Types) > 0 ||
-        (type & TsNameType.ExportOnlyBindings) > 0
+        scope.flags &
+        (ScopeFlag.TS_MODULE | ScopeFlag.TS_NAMESPACE | ScopeFlag.TS_GLOBAL)
       ) {
+        (scope.deferredExports ??= []).push(id);
         return;
       }
     }

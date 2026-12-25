@@ -6,214 +6,248 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        # Often minor versions require human intervention, so it's safer if we
-        # force ourselves to always create them locally.
-        description: ⚠️ This workflow can only automatically release patch versions, or Babel 8 pre-releases
+        description: The version to release
         required: true
         default: patch
         type: choice
         options:
+          - prerelease
           - patch
-          - breaking-prerelease
+          - minor
+      force-release-all:
+        # By default only the packages that changed since the last release are
+        # published, to avoid npm caching problems.
+        description: Release all packages, even the ones that did not change
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
-  check-release-type:
-    name: Check the release type
-    runs-on: ubuntu-latest
-    outputs:
-      is-babel-8: >-
-        ${{
-          (github.event_name == 'push' && startsWith(github.event.ref, 'refs/tags/v8')) ||
-          (github.event_name == 'workflow_dispatch' && github.event.inputs.version == 'breaking-prerelease')
-        }}
-    steps:
-      - name: Log
-        run: |
-          echo "Is Babel 8 push? ${{ github.event_name == 'push' && startsWith(github.event.ref, 'refs/tags/v8') }}"
-          echo "Is Babel 8 dispatch? ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.version == 'breaking-prerelease' }}"
-
   log-updates:
     name: Log packages to publish
     runs-on: ubuntu-latest
-    needs: check-release-type
-    if: needs.check-release-type.outputs.is-babel-8 == 'false'
     steps:
       - name: Checkout the new tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
+          persist-credentials: false
           fetch-depth: 0
       - name: This release will publish the following packages
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            yarn release-tool version --dry patch
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            plan="$(yarn release-tool version --dry ${{ inputs.force-release-all && '--all' || '-f @babel/standalone' }} "$VERSION")"
+            echo "$plan"
+            # " - @babel/core: 8.1.0 => 8.1.1" -> "@babel/core@8.1.1"
+            packages="$(sed -n 's/^ - \(.*\): .* => \(.*\)$/\1@\2/p' <<< "$plan")"
+            title="Packages to version"
           else
-            git diff --name-only HEAD^..HEAD
-          fi;
+            packages="$(git diff --name-only HEAD^ HEAD -- '*/package.json' |
+              xargs -r jq -r 'select(.private != true) | "\(.name)@\(.version)"')"
+            echo "$packages"
+            title="Packages to stage on npm"
+          fi
+          {
+            echo "### $title ($(grep -c . <<< "$packages"))"
+            if [ -n "$packages" ]; then
+              echo
+              sed 's/.*/- `&`/' <<< "$packages"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  ensure-npm-packages-exist:
+    name: Ensure npm packages exist
+    runs-on: ubuntu-latest
+    # Only needed before publishing, and a workflow_dispatch run does not
+    # publish. If a package is missing, the tag-triggered run fails here before
+    # publishing anything, and can be re-run once the package has been created.
+    if: github.event_name == 'push'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Use Node.js latest
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          check-latest: true
+          cache: "yarn"
+      - name: Install
+        run: yarn install
+      - name: Ensure npm packages exist
+        run: |
+          node ./scripts/ensure-packages-exist.ts --check-only
 
   git-version:
-    permissions:
-      contents: write # for Git to git push
     name: Create git tag and commit
     runs-on: ubuntu-latest
-    needs: check-release-type
     if: github.event_name == 'workflow_dispatch'
-    outputs:
-      branch: ${{ steps.branch-name.outputs.branch }}
+    # Holds the credentials of the release GitHub App
+    environment: release
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          # Otherwise the persisted GITHUB_TOKEN is used instead of the token in the push URL
+          persist-credentials: false
 
       - name: Set @babel-bot as committer
         run: |
           git config user.name "Babel Bot"
           git config user.email "babel-bot@users.noreply.github.com"
 
-      - name: Create new version (Babel 7)
-        if: needs.check-release-type.outputs.is-babel-8 == 'false'
+      - name: Create new version
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
           make new-version-checklist
-          yarn release-tool version -f @babel/standalone --yes patch
+          yarn release-tool version ${{ inputs.force-release-all && '--all' || '-f @babel/standalone' }} --yes "$VERSION"
 
-      - name: Create new version (Babel 8)
-        if: needs.check-release-type.outputs.is-babel-8 == 'true'
+      - name: Check that the REQUIRED_VERSION ranges accept the new @babel/core
+        run: make check-required-versions
+
+      - name: Get the new tag name
+        id: tag-name
         run: |
-          make new-babel-8-version
+          tag="$(git describe --exact-match)"
+          echo "$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-      - name: Compute temporary branch name
-        id: branch-name
-        run: |
-          branch="release/temp/$(git describe --abbrev=0)"
-          echo $branch
-          echo "branch=$branch" >> $GITHUB_OUTPUT
+      # The release GitHub App is exempt from the merge queue ruleset and from
+      # the `v*` tag ruleset, so it can push the release commit directly to the
+      # branch and create the tag.
+      - name: Generate release GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
 
+      # If the branch has moved since this workflow started, the push is
+      # rejected as non-fast-forward and nothing is released. The push is
+      # atomic, so the tag is never created without the branch update.
+      #
+      # Unlike a tag pushed with GITHUB_TOKEN, the tag pushed with the app
+      # token triggers this workflow through `on: push: tags`, and that run
+      # builds and publishes the release. Its commit is the release commit,
+      # so the npm provenance points to it instead of to its parent.
       - name: Push to GitHub
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          TAG: ${{ steps.tag-name.outputs.tag }}
         run: |
-          git push "https://babel-bot:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" HEAD:"${{ steps.branch-name.outputs.branch }}" --follow-tags
+          git push --atomic "https://x-access-token:${APP_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            HEAD:"${GITHUB_REF}" "refs/tags/${TAG}"
 
   npm-release:
     name: Build, Test and Publish
     runs-on: ubuntu-latest
     needs:
-      - check-release-type
-      - git-version
+      - log-updates
+      - ensure-npm-packages-exist
+    # A workflow_dispatch run only creates and pushes the tag, see git-version
+    if: github.event_name == 'push'
     environment: npm
-    # The default condition is success(), but this is false when one of the previous jobs is skipped
-    if: |
-      always() &&
-      (needs.git-version.result == 'success' || needs.git-version.result == 'skipped') &&
-      needs.check-release-type.result == 'success'
+    cache-mode: none
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           fetch-depth: 0
-      - name: Checkout the temporary branch
-        if: needs.git-version.result == 'success'
-        run: git checkout ${{ needs.git-version.outputs.branch }}
+      - name: Use Node.js latest
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          check-latest: true
+          package-manager-cache: false # Never use the cache in release builds to avoid cache poisoning.
 
       - name: Set @babel-bot as committer
         run: |
           git config user.name "Babel Bot"
           git config user.email "babel-bot@users.noreply.github.com"
 
-      - name: Bump package versions (Babel 8)
-        if: needs.check-release-type.outputs.is-babel-8 == 'true'
-        run: |
-          make new-babel-8-version-create-commit-ci
-          YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn
-
       - name: Build and Test
         run: make prepublish
         env:
-          # Hack: use FORCE_COLOR so that supports-color@5 returnes true for GitHub CI
+          # Hack: use FORCE_COLOR so that supports-color@5 returns true for GitHub CI
           # Remove once `chalk` is bumped to 4.0.
           FORCE_COLOR: true
-          # Note: `false` doesn't work here, because env vars are strings and Boolean('false')
-          # is true. Use the empry string instead.
-          BABEL_8_BREAKING: ${{ needs.check-release-type.outputs.is-babel-8 == 'true' || '' }}
 
-      - name: Publish to npm (Babel 7)
-        run: yarn release-tool publish --yes
-        if: needs.check-release-type.outputs.is-babel-8 == 'false'
-        env:
-          YARN_NPM_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # This run may have been started, or re-run, for a release that has been
+      # aborted since: the checkout still finds its commit after the tag is gone.
+      - name: Check that the release has not been aborted
+        run: |
+          # Not in a pipeline, which would hide a failure of `git ls-remote`
+          refs="$(git ls-remote origin "$GITHUB_REF" "$GITHUB_REF^{}")"
+          tagged="$(tail -n 1 <<< "$refs" | cut -f 1)"
+          if [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::$GITHUB_REF_NAME no longer points to $GITHUB_SHA on GitHub"
+            exit 1
+          fi
+
+      # The packages are staged rather than published: a maintainer has to
+      # approve them on npm (`npm stage approve <stage-id>`, with 2FA) before
+      # they are released.
+      - name: Stage on npm
+        run: yarn release-tool publish --yes --provenance --stage
 
       - name: Generate babel-types docs
         continue-on-error: true
-        if: needs.check-release-type.outputs.is-babel-8 == 'false'
         run: |
-          mkdir build
-          node ./scripts/set-module-type.js commonjs
-          node ./packages/babel-types/scripts/generators/docs.js > ./build/types.md
+          mkdir -p build
+          node ./packages/babel-types/scripts/generators/docs.ts > ./build/types.md
 
       - name: Upload babel-types docs
         continue-on-error: true
-        if: needs.check-release-type.outputs.is-babel-8 == 'false'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: babel-types-docs
           path: build/types.md
           retention-days: 3
 
-      - name: Publish to npm (Babel 8)
-        # --tag-version-prefix must match the one set in `make new-babel-8-version-create-branch`
-        run: yarn release-tool publish --yes --tag next --tag-version-prefix tmp.v
-        if: needs.check-release-type.outputs.is-babel-8 == 'true'
-        env:
-          YARN_NPM_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          BABEL_8_BREAKING: true
-          USE_ESM: true
-
   github-release:
     name: Create GitHub release draft
     runs-on: ubuntu-latest
+    # After publishing, so that a release that is aborted has no draft
     needs:
-      - check-release-type
-      - git-version
-    # The default condition is success(), but this is false when one of the previous jobs is skipped
-    if: |
-      always() &&
-      (needs.git-version.result == 'success' || needs.git-version.result == 'skipped') &&
-      needs.check-release-type.result == 'success'
+      - npm-release
+    # A workflow_dispatch run only creates and pushes the tag, see git-version
+    if: github.event_name == 'push'
     outputs:
-      is-main: ${{ steps.is-main.outputs.result == 1 }}
+      is-main: ${{ steps.is-main.outputs.result }}
       changelog: ${{ steps.changelog.outputs.changelog }}
       version: ${{ steps.tags.outputs.new }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           fetch-depth: 0
 
+      # Not whether the tag is the tip of "main": other commits may have been
+      # merged since the tag was pushed.
       - name: Check if releasing from main
         id: is-main
-        uses: babel/actions/ref-matches-branch@v2
-        with:
-          name: main
-
-      - name: Checkout the temporary branch
-        if: needs.git-version.result == 'success'
-        run: git checkout ${{ needs.git-version.outputs.branch }}
+        run: |
+          if git merge-base --is-ancestor HEAD origin/main; then
+            echo "result=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Get tag info
         id: tags
         uses: babel/actions/get-release-tags@v2
         with:
-          # GitHub workflow do not support the ternary operator:
-          # https://github.com/actions/runner/issues/409
-          # `a && b || c` is equivalent to `a ? b : c` if `b` is truthy
-          prefix: ${{ needs.check-release-type.outputs.is-babel-8 == 'true' && 'v8' || 'v7' }}
-
-      - name: Use Babel 8 PR labels
-        if: needs.check-release-type.outputs.is-babel-8 == 'true'
-        run: |
-          node -e "
-            const pkg = require('./package.json');
-            pkg.changelog.labels = pkg.changelog.labels_breaking
-            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2))
-          "
+          prefix: v8
 
       - name: Generate the changelog
         id: changelog
@@ -221,7 +255,7 @@ jobs:
         with:
           from: ${{ steps.tags.outputs.old }}
           to: ${{ steps.tags.outputs.new }}
-          filter: ${{ needs.check-release-type.outputs.is-babel-8 == 'true' && 'v8' || 'v7' }}
+          filter: v8
         env:
           GITHUB_AUTH: ${{ secrets.GITHUB_TOKEN }}
 
@@ -233,75 +267,81 @@ jobs:
           token: ${{ secrets.BOT_TOKEN }}
 
   github-push:
-    permissions:
-      contents: write # for Git to git push
-    name: Push release commit to "main"
+    name: Push CHANGELOG.md to "main"
     runs-on: ubuntu-latest
     needs:
       - npm-release
       - github-release
-      - git-version
-      - check-release-type
-    # The default condition is success(), but this is false when one of the previous jobs is skipped
-    if: |
-      always() &&
-      needs.npm-release.result == 'success' &&
-      needs.github-release.result == 'success' &&
-      needs.github-release.outputs.is-main
+    if: needs.github-release.outputs.is-main == 'true'
+    # Holds the credentials of the release GitHub App. It runs for a `v*` tag,
+    # so the environment must allow `v*` tags, and the tag ruleset must keep
+    # anyone else from creating them.
+    environment: release
     steps:
-      - uses: actions/checkout@v4
+      # The release commit and tag are already on GitHub, so this job only adds
+      # the CHANGELOG.md commit on top of the current "main".
+      - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
-      - name: Checkout the temporary branch
-        if: needs.git-version.result == 'success'
-        run: git checkout ${{ needs.git-version.outputs.branch }}
-
-      - name: Get changelog file name
-        id: filename
-        run: |
-          echo "filename=${{ needs.check-release-type.outputs.is-babel-8 == 'true' && '.github/CHANGELOG-v8.md' || 'CHANGELOG.md' }}" >> $GITHUB_OUTPUT
+          ref: main
+          # Otherwise the persisted GITHUB_TOKEN is used instead of the token in the push URL
+          persist-credentials: false
 
       - name: Update CHANGELOG.md
         uses: babel/actions/update-changelog@v2
         with:
           changelog: ${{ needs.github-release.outputs.changelog }}
-          filename: ${{ steps.filename.outputs.filename }}
+          filename: CHANGELOG.md
 
       - name: Commit CHANGELOG.md
+        env:
+          VERSION: ${{ needs.github-release.outputs.version }}
         run: |
-          git add ${{ steps.filename.outputs.filename }}
-          git -c user.name="Babel Bot" -c user.email="babel-bot@users.noreply.github.com" \
-            commit -m "Add ${{ needs.github-release.outputs.version }} to ${{ steps.filename.outputs.filename }} [skip ci]" --no-verify --quiet
+          # Not `git -c`: the push step may need the identity to rebase this commit
+          git config user.name "Babel Bot"
+          git config user.email "babel-bot@users.noreply.github.com"
+          git add CHANGELOG.md
+          git commit -m "Add $VERSION to CHANGELOG.md [skip ci]" --no-verify --quiet
 
+      - name: Generate release GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      # "main" may have moved since the checkout. The CHANGELOG.md commit is not
+      # tagged, so it is safe to rebase it on top of the new commits.
       - name: Push to GitHub
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
-          git push "https://babel-bot:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main --follow-tags
-
-      - name: Delete temporary branch from GitHub
-        if: needs.git-version.result == 'success'
-        run: git push "https://babel-bot:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" :${{ needs.git-version.outputs.branch }}
+          remote="https://x-access-token:${APP_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          for _ in 1 2 3; do
+            if git push "$remote" HEAD:main; then
+              exit 0
+            fi
+            git pull --rebase "$remote" main
+          done
+          exit 1
 
   types-docs-updates:
     name: Update Babel types docs
     runs-on: ubuntu-latest
     needs:
-      - check-release-type
       - github-release
-      - github-push
     if: |
       always() &&
-      needs.check-release-type.outputs.is-babel-8 == 'false' &&
-      needs.github-push.result == 'success' &&
       needs.github-release.result == 'success' &&
-      needs.github-release.outputs.is-main
+      needs.github-release.outputs.is-main == 'true'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: babel/website
           fetch-depth: 0 # Otherwise we cannot push
           persist-credentials: false # So that we can push with BOT_TOKEN, otherwise it doesn't trigger CI
       - name: Download babel-types docs
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: babel-types-docs
           # Downloaded as ./docs/types.md
@@ -314,13 +354,17 @@ jobs:
             echo "No babel-types docs changes."
             exit 0
           else
-            echo "hasChanges=true" >> $GITHUB_OUTPUT
+            echo "hasChanges=true" >> "$GITHUB_OUTPUT"
           fi
           git checkout -b update-types-docs
           git config user.name "Babel Bot"
           git config user.email "babel-bot@users.noreply.github.com"
           git commit -am "docs: update babel types"
-          git push --force "https://babel-bot:${{ secrets.BOT_TOKEN }}@github.com/babel/website.git" update-types-docs
+      - name: Push website changes
+        if: steps.prepare-website-changes.outputs.hasChanges == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: git -c 'credential.helper=!gh auth git-credential' push --force origin update-types-docs
       - name: Create Pull Request
         uses: babel/actions/create-pull-request@v2
         if: steps.prepare-website-changes.outputs.hasChanges == 'true'

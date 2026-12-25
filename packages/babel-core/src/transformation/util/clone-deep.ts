@@ -33,11 +33,14 @@ function deepClone(
       const keys = Object.keys(value);
       for (let i = 0; i < keys.length; i++) {
         const key = keys[i];
+        // Perf: read each property once, since `value[key]` is a slow
+        // megamorphic load
+        const property = value[key];
         cloned[key] =
-          typeof value[key] !== "object"
-            ? value[key]
+          typeof property !== "object"
+            ? property
             : deepClone(
-                value[key],
+                property,
                 cache,
                 allowCircle ||
                   key === "leadingComments" ||
@@ -58,16 +61,8 @@ function deepClone(
 export default function <T>(value: T): T {
   if (typeof value !== "object") return value;
 
-  if (process.env.BABEL_8_BREAKING) {
-    if (!process.env.IS_PUBLISH && depth > 0) {
-      throw new Error("depth > 0");
-    }
-    return deepClone(value, new Map(), false);
-  } else {
-    try {
-      return deepClone(value, new Map(), true);
-    } catch (_) {
-      return structuredClone(value);
-    }
+  if (!process.env.IS_PUBLISH && depth > 0) {
+    throw new Error("depth > 0");
   }
+  return deepClone(value, new Map(), false);
 }

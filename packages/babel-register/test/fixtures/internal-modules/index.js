@@ -1,4 +1,5 @@
-const register = require('../../..');
+const { createRequire } = require('module');
+const register = require('../../..').default;
 
 register( {
   ignore: [],
@@ -7,8 +8,11 @@ register( {
   plugins: [require.resolve("./plugin")]
 } );
 
+// Load the same copy of convert-source-map that @babel/core uses
+const coreRequire = createRequire(require.resolve('@babel/core'));
+
 console.log(
   JSON.stringify({
-    convertSourceMap: require('convert-source-map').fromObject.toString()
+    convertSourceMap: coreRequire('convert-source-map').fromObject.toString()
   })
 );

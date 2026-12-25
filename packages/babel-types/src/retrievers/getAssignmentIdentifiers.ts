@@ -11,7 +11,7 @@ export default function getAssignmentIdentifiers(
   node: t.Node | t.Node[],
 ): Record<string, t.Identifier> {
   // null represents holes in an array pattern
-  const search: (t.Node | null)[] = [].concat(node);
+  const search: (t.Node | null)[] = ([] as t.Node[]).concat(node);
   const ids = Object.create(null);
 
   while (search.length) {
@@ -47,6 +47,17 @@ export default function getAssignmentIdentifiers(
         if (id.operator === "delete") {
           search.push(id.argument);
         }
+        break;
+
+      // Type assertions and parentheses around an assignment target:
+      // `(a as any) = 1`, `a!++`, `[(a)] = []`
+      case "ParenthesizedExpression":
+      case "TSAsExpression":
+      case "TSSatisfiesExpression":
+      case "TSTypeAssertion":
+      case "TSNonNullExpression":
+      case "TypeCastExpression":
+        search.push(id.expression);
         break;
 
       case "Identifier":
